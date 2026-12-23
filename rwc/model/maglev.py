@@ -1,0 +1,534 @@
+"""Maglev prefiller Q, decoder P, and the recurrent K/V injection.
+
+Equation numbers throughout refer to SPEC.md section 3.
+
+The central invariant of this file is the **shift**. The prefiller emits a
+memory target at every position, ``m'_{1:T} = Q(x_{1:T})`` with ``m'_0 = 0``.
+The decoder at position ``t`` consumes ``m'_{t-1}`` -- the *previous* position's
+target -- and emits ``m_t`` (Eq. 3). That is the parallel, teacher-forced
+simulation of inference, where at step ``t`` the decoder can only hold
+``m_{t-1}``, since ``m_t`` is precisely what it is about to produce. Feed
+``m'_t`` at position ``t`` instead and the consistency term collapses toward
+triviality, because the decoder can learn to pass its input through to its
+output. ``shift_memory`` is the only place this happens and it is asserted in
+``tests/test_recurrence_equivalence.py``.
+"""
+
+from __future__ import annotations
+
+from functools import partial
+from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
+
+import torch
+from torch import Tensor, nn
+
+from ..config import ModelConfig
+from .attention import RoPE, SlidingKVCache, causal_mask, sliding_window_mask
+from .blocks import AttnAux, RMSNorm, TransformerBlock
+
+__all__ = ["RecurrentInjection", "MaglevModel", "MaglevOutput", "soft_cap"]
+
+
+def soft_cap(logits: Tensor, cap: float) -> Tensor:
+    """Eq. 4 logit soft-cap: ``cap * tanh(o / cap)``."""
+    return cap * torch.tanh(logits / cap)
+
+
+class MaglevOutput(NamedTuple):
+    logits: Tensor  # (B, T, vocab), already soft-capped
+    m: Tensor  # (B, T, d) decoder memory, post-final-norm
+    m_prime: Optional[Tensor]  # (B, T, d) prefiller targets, None in recurrent mode
+    aux: Tuple[AttnAux, ...]  # per decoder layer
+
+
+class RecurrentInjection(nn.Module):
+    """Layer-specific recurrent K/V injection, Eq. 6-8.
+
+    ``W_k_rec``/``W_v_rec`` are shared across the sequence but layer-specific,
+    per SPEC.md section 3.
+    """
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.n_kv_heads = cfg.n_kv_heads
+        self.d_head = cfg.d_head
+
+        self.W_k_rec = nn.Linear(cfg.d_model, cfg.d_kv, bias=False)  # Eq. 6
+        self.W_v_rec = nn.Linear(cfg.d_model, cfg.d_kv, bias=False)  # Eq. 6
+        self.G_loc = nn.Linear(cfg.d_model, cfg.d_kv, bias=False)  # Eq. 7
+        self.G_rec = nn.Linear(cfg.d_model, cfg.d_kv, bias=False)  # Eq. 7
+        # RMSNorm of Eq. 6, computed per head over d_head with a per-key-dim gain.
+        self.k_rec_gain = nn.Parameter(torch.ones(cfg.d_kv))
+
+
+    def _norm_k_rec(self, k_rec: Tensor) -> Tensor:
+        """RMSNorm over d_head, per head (Eq. 6)."""
+        b, t, _ = k_rec.shape
+        x = k_rec.view(b, t, self.n_kv_heads, self.d_head).float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.cfg.norm_eps)
+        x = x.view(b, t, -1) * self.k_rec_gain.float()
+        return x.to(k_rec.dtype)
+
+    def _split(self, x: Tensor) -> Tensor:
+        b, t, _ = x.shape
+        return x.view(b, t, self.n_kv_heads, self.d_head).transpose(1, 2)
+
+    def forward(
+        self,
+        a: Tensor,
+        k: Tensor,
+        v: Tensor,
+        cos: Tensor,
+        sin: Tensor,
+        *,
+        mem: Tensor,
+        detach_gate_input: bool = False,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        """Mix recurrent K/V into local K/V.
+
+        ``a``   (B, T, d)      normalised residual entering the sublayer (Eq. 7)
+        ``k,v`` (B, Hkv, T, dh) local keys/values, RoPE already applied to ``k``
+        ``mem`` (B, T, d)      memory read at each position, i.e. ``m'_{t-1}``
+
+        ``detach_gate_input`` is used only by read-influence Estimator A: the
+        gates are the one place a *local*-path dependence on memory leaks in, so
+        detaching them confines the gradient to the recurrent channel.
+        """
+
+        k_rec = self._norm_k_rec(self.W_k_rec(mem))  # Eq. 6
+        v_rec = self.W_v_rec(mem)  # Eq. 6
+
+        a_gate = a.detach() if detach_gate_input else a
+        g_loc = 2.0 * torch.sigmoid(self.G_loc(a_gate))  # Eq. 7, neutral at 0
+        g_rec = 2.0 * torch.sigmoid(self.G_rec(a_gate))  # Eq. 7
+
+        k_rec = RoPE.rotate(self._split(k_rec), cos, sin)  # RoPE before mixing
+        v_rec = self._split(v_rec)
+        g_loc_h = self._split(g_loc)
+        g_rec_h = self._split(g_rec)
+
+        k_bar = g_loc_h * k + g_rec_h * k_rec  # Eq. 8, elementwise
+        v_bar = g_loc_h * v + g_rec_h * v_rec  # Eq. 8
+        return k_bar, v_bar, g_rec
+
+
+
+
+class MaglevModel(nn.Module):
+    """Prefiller Q (training only) coupled to sliding-window decoder P."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        cfg.validate()
+        self.cfg = cfg
+        self.prefiller_kinds = cfg.layer_kinds("prefiller")
+        self.decoder_kinds = cfg.layer_kinds("decoder")
+
+        self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.rope = RoPE(cfg.d_head, cfg.max_seq_len, cfg.rope_theta) if cfg.rope else None
+
+        if cfg.sharing == "shared":
+            blocks = nn.ModuleList(TransformerBlock(cfg) for _ in range(cfg.n_layers))
+            self.prefiller_blocks = blocks
+            self.decoder_blocks = blocks
+            self.norm = RMSNorm(cfg.d_model, cfg.norm_eps)
+            self.prefiller_norm = self.norm
+            self.decoder_norm = self.norm
+            # Separate residual scaling on the decoder path (SPEC.md section 3):
+            # the shared blocks see a different input distribution there.
+            self.dec_res_scale = nn.Parameter(torch.ones(cfg.n_layers, 2))
+        else:
+            self.prefiller_blocks = nn.ModuleList(
+                TransformerBlock(cfg) for _ in range(cfg.n_layers)
+            )
+            self.decoder_blocks = nn.ModuleList(
+                TransformerBlock(cfg) for _ in range(cfg.n_layers)
+            )
+            self.prefiller_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
+            self.decoder_norm = RMSNorm(cfg.d_model, cfg.norm_eps)
+            self.dec_res_scale = None
+
+        self.injections = nn.ModuleList(
+            RecurrentInjection(cfg) for _ in range(cfg.n_layers)
+        )
+
+        # Identity path for the memory (see ModelConfig.memory_residual). Bias
+        # is set so the gate starts near 1: the recurrence begins at roughly the
+        # identity, making maintenance free and leaving only writing to learn.
+        self.mem_gate = (
+            nn.Linear(cfg.d_model, cfg.d_model) if cfg.memory_residual else None
+        )
+        self._gate_bias_init = cfg.memory_gate_bias
+
+        if cfg.tie_embeddings:
+            self.lm_head = None  # uses embed.weight
+        else:
+            self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+
+        self._mask_cache: Dict[Tuple[str, int, str], Tensor] = {}
+        self.apply(self._init_weights)
+
+        # Forget-gate bias INITIALISATION, not a fixed additive constant. Adding
+        # it at every forward pass would pin the gate at a value the model can
+        # never move off, making it a hyperparameter we introduced. As an init it
+        # is the standard LSTM forget-gate trick -- start near the identity so
+        # maintenance is free, then let gradient descent choose the balance
+        # between remembering and write bandwidth.
+        if self.mem_gate is not None:
+            nn.init.constant_(self.mem_gate.bias, self._gate_bias_init)
+
+    # ---- construction helpers --------------------------------------------
+
+    def _init_weights(self, module: nn.Module) -> None:
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, std=0.02)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, std=0.02)
+
+    def _mask(self, kind: str, t: int, device: torch.device) -> Tensor:
+        key = (kind, t, str(device))
+        if key not in self._mask_cache:
+            if kind == "S":
+                mask = sliding_window_mask(t, t, self.cfg.window, device)
+            else:
+                mask = causal_mask(t, t, device)
+            self._mask_cache[key] = mask
+        return self._mask_cache[key]
+
+    def _head(self, m: Tensor) -> Tensor:
+        w = self.embed.weight if self.lm_head is None else self.lm_head.weight
+        return soft_cap(m @ w.t(), self.cfg.logit_cap)  # Eq. 4
+
+    # ---- the shift --------------------------------------------------------
+
+    @staticmethod
+    def shift_memory(m_prime: Tensor) -> Tensor:
+        """Eq. 3's shift: ``mem_in[:, 0] = 0`` and ``mem_in[:, t] = m'[:, t-1]``.
+
+        Built with a cat rather than in-place assignment so the graph back into
+        the prefiller stays intact.
+        """
+        b, _, d = m_prime.shape
+        zero = m_prime.new_zeros(b, 1, d)
+        return torch.cat([zero, m_prime[:, :-1]], dim=1)
+
+    # ---- forward passes ---------------------------------------------------
+
+    def forward_prefiller(self, tokens: Tensor, *, impl: Optional[str] = None) -> Tensor:
+        """``m'_{1:T} = Q(x_{1:T})`` -- the post-final-norm prefiller state."""
+        impl = impl or self.cfg.attn_impl
+        t = tokens.shape[1]
+        positions = torch.arange(t, device=tokens.device)
+        h = self.embed(tokens)
+        for block, kind in zip(self.prefiller_blocks, self.prefiller_kinds):
+            h, _ = block(
+                h,
+                rope=self.rope,
+                positions=positions,
+                mask=self._mask(kind, t, tokens.device),
+                impl=impl,
+            )
+        return self.prefiller_norm(h)
+
+    def forward_decoder(
+        self,
+        tokens: Tensor,
+        mem_in: Tensor,
+        *,
+        positions: Optional[Tensor] = None,
+        caches: Optional[Sequence[SlidingKVCache]] = None,
+        need_mass: bool = False,
+        detach_gate_input: bool = False,
+        impl: Optional[str] = None,
+        exit_depth: Optional[Tensor] = None,
+    ) -> Tuple[Tensor, Tensor, Tuple[AttnAux, ...]]:
+        """``m_{1:T} = P(x_{1:T}, mem_in)``. ``mem_in`` is already shifted.
+
+        ``exit_depth`` (B, T) int, values in 1..n_loops: how many loops each
+        token runs. None means every token runs all n_loops. See
+        ``_forward_decoder_looped`` for what an early exit does.
+        """
+        impl = impl or self.cfg.attn_impl
+        if need_mass:
+            impl = "math"  # attn_mass is only available from the math backend
+        t = tokens.shape[1]
+        if positions is None:
+            positions = torch.arange(t, device=tokens.device)
+
+        if self.cfg.n_loops > 1 or exit_depth is not None:
+            return self._forward_decoder_looped(
+                tokens,
+                mem_in,
+                positions=positions,
+                caches=caches,
+                need_mass=need_mass,
+                detach_gate_input=detach_gate_input,
+                impl=impl,
+                exit_depth=exit_depth,
+            )
+
+        h = self.embed(tokens)
+        aux: List[AttnAux] = []
+        for i, (block, kind) in enumerate(zip(self.decoder_blocks, self.decoder_kinds)):
+            inject = partial(
+                self.injections[i], mem=mem_in, detach_gate_input=detach_gate_input
+            )
+            scale = None
+            if self.dec_res_scale is not None:
+                scale = (self.dec_res_scale[i, 0], self.dec_res_scale[i, 1])
+            h, a = block(
+                h,
+                rope=self.rope,
+                positions=positions,
+                mask=None if caches is not None else self._mask(kind, t, tokens.device),
+                impl=impl,
+                inject=inject,
+                need_mass=need_mass,
+                cache=caches[i] if caches is not None else None,
+                residual_scale=scale,
+            )
+            aux.append(a)
+
+        m = self.decoder_norm(h)  # the decoder's post-final-norm state *is* m_t
+        if self.mem_gate is not None:
+            # m_t = f * m_{t-1} + (1 - f) * decoder_norm(h_t). mem_in[t] is
+            # m_{t-1} by construction (Eq. 3's shift), so this is exactly a
+            # GRU-style convex update on the memory, and it holds identically in
+            # the parallel and recurrent paths.
+            f = torch.sigmoid(self.mem_gate(h))
+            m = f * mem_in + (1.0 - f) * m
+        return self._head(m), m, tuple(aux)
+
+    def _forward_decoder_looped(
+        self,
+        tokens: Tensor,
+        mem_in: Tensor,
+        *,
+        positions: Tensor,
+        caches: Optional[Sequence[SlidingKVCache]],
+        need_mass: bool,
+        detach_gate_input: bool,
+        impl: str,
+        exit_depth: Optional[Tensor],
+    ) -> Tuple[Tensor, Tensor, Tuple[AttnAux, ...]]:
+        """The decoder stack applied ``n_loops`` times with tied weights.
+
+        Every loop re-reads the same memory ``mem_in`` (= m_{t-1}) through the
+        same layer-specific injections. Loop ``j`` layer ``i`` attends over its
+        own per-loop K/V history: cache ``j * n_layers + i`` in recurrent mode,
+        the same sliding mask in parallel mode. That is what keeps the two modes
+        identical, and why the local reach is n_loops * L * (W - 1).
+
+        A token with ``exit_depth = e < n_loops`` stops after loop ``e``:
+
+        * its hidden state is frozen at its value after loop ``e``, so its
+          output, its memory write ``m_t`` and (under memory_gate_source
+          'final') its retention gate all come from that shallower state;
+        * at every deeper loop it exposes, at each layer, the K/V it produced at
+          that layer in loop ``e`` (copy-on-exit), so later tokens that read it
+          through local attention see a fixed, shallower entry.
+
+        Exited tokens are still pushed through the deeper blocks so the batch
+        stays rectangular; whatever those blocks compute for them is discarded.
+        This costs compute but changes no result. The point of this code is to
+        measure what an exit does, not to save time.
+        """
+        n_loops, n_layers = self.cfg.n_loops, self.cfg.n_layers
+        b, t = tokens.shape
+        if exit_depth is not None:
+            if exit_depth.shape != (b, t):
+                raise ValueError(
+                    f"exit_depth has shape {tuple(exit_depth.shape)}, expected {(b, t)}"
+                )
+            if caches is None:
+                # Recurrent mode validates the whole tensor once in
+                # forward_recurrent; checking per token would sync every step.
+                self._check_exit_range(exit_depth)
+            exit_depth = exit_depth.to(tokens.device)
+        if caches is not None and len(caches) != n_loops * n_layers:
+            raise ValueError(
+                f"looped decoder needs {n_loops * n_layers} caches, got {len(caches)}"
+            )
+
+        h = self.embed(tokens)
+        aux: List[AttnAux] = []
+        h_loop1: Optional[Tensor] = None
+        # K/V each layer produced in the last loop each token was active in.
+        stored: List[Optional[Tuple[Tensor, Tensor]]] = [None] * n_layers
+
+        for j in range(n_loops):
+            active = None if exit_depth is None else exit_depth > j  # (B, T)
+            h_start = h
+            for i, (block, kind) in enumerate(zip(self.decoder_blocks, self.decoder_kinds)):
+                inject = self._exit_aware_inject(
+                    i, mem_in, detach_gate_input, active, stored
+                )
+                scale = None
+                if self.dec_res_scale is not None:
+                    scale = (self.dec_res_scale[i, 0], self.dec_res_scale[i, 1])
+                h, a = block(
+                    h,
+                    rope=self.rope,
+                    positions=positions,
+                    mask=None if caches is not None else self._mask(kind, t, tokens.device),
+                    impl=impl,
+                    inject=inject,
+                    need_mass=need_mass,
+                    cache=caches[j * n_layers + i] if caches is not None else None,
+                    residual_scale=scale,
+                )
+                aux.append(a)
+            if active is not None:
+                h = torch.where(active.unsqueeze(-1), h, h_start)
+            if j == 0:
+                h_loop1 = h
+
+        m = self.decoder_norm(h)
+        if self.mem_gate is not None:
+            gate_state = h_loop1 if self.cfg.memory_gate_source == "loop1" else h
+            f = torch.sigmoid(self.mem_gate(gate_state))
+            m = f * mem_in + (1.0 - f) * m
+        return self._head(m), m, tuple(aux)
+
+    def _check_exit_range(self, exit_depth: Tensor) -> None:
+        if exit_depth.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            raise ValueError("exit_depth must be an integer tensor")
+        lo, hi = int(exit_depth.min()), int(exit_depth.max())
+        if lo < 1 or hi > self.cfg.n_loops:
+            raise ValueError(
+                f"exit_depth values must lie in 1..{self.cfg.n_loops}; got {lo}..{hi}"
+            )
+
+    def _exit_aware_inject(
+        self,
+        layer: int,
+        mem_in: Tensor,
+        detach_gate_input: bool,
+        active: Optional[Tensor],
+        stored: List[Optional[Tuple[Tensor, Tensor]]],
+    ):
+        """Layer ``layer``'s injection, with copy-on-exit applied to its K/V.
+
+        The injection's output is exactly the K/V that attention appends to the
+        cache (or attends over, in parallel mode), so swapping exited tokens'
+        entries here is the one place copy-on-exit has to happen.
+        """
+        base = partial(
+            self.injections[layer], mem=mem_in, detach_gate_input=detach_gate_input
+        )
+
+        def inject(a: Tensor, k: Tensor, v: Tensor, cos: Tensor, sin: Tensor):
+            k_bar, v_bar, g_rec = base(a, k, v, cos, sin)
+            if active is not None and stored[layer] is not None:
+                keep = active[:, None, :, None]  # (B, 1, T, 1) over (B, Hkv, T, dh)
+                k_old, v_old = stored[layer]
+                k_bar = torch.where(keep, k_bar, k_old.to(k_bar.dtype))
+                v_bar = torch.where(keep, v_bar, v_old.to(v_bar.dtype))
+            stored[layer] = (k_bar, v_bar)
+            return k_bar, v_bar, g_rec
+
+        return inject
+
+    def forward_train(
+        self,
+        tokens: Tensor,
+        *,
+        need_mass: bool = False,
+        detach_prefiller: bool = False,
+        impl: Optional[str] = None,
+        exit_depth: Optional[Tensor] = None,
+    ) -> MaglevOutput:
+        """The two sequence-parallel training passes of Eq. 3.
+
+        ``detach_prefiller`` cuts the decoder's gradient into Q. Default off:
+        with it on, Q would be trained only by the consistency term, which pulls
+        it toward P and is degenerate (see README assumptions).
+        """
+        m_prime = self.forward_prefiller(tokens, impl=impl)
+        mem_in = self.shift_memory(m_prime.detach() if detach_prefiller else m_prime)
+        logits, m, aux = self.forward_decoder(
+            tokens, mem_in, need_mass=need_mass, impl=impl, exit_depth=exit_depth
+        )
+        return MaglevOutput(logits=logits, m=m, m_prime=m_prime, aux=aux)
+
+    # ---- recurrent inference (Eq. 10) -------------------------------------
+
+    def make_caches(
+        self, batch: int, *, device: torch.device, dtype: torch.dtype
+    ) -> List[SlidingKVCache]:
+        return [
+            SlidingKVCache(
+                batch,
+                self.cfg.n_kv_heads,
+                self.cfg.d_head,
+                self.cfg.window,
+                device=device,
+                dtype=dtype,
+            )
+            # One cache per (loop, layer): loop j layer i is cache j*n_layers+i.
+            for _ in range(self.cfg.n_layers * self.cfg.n_loops)
+        ]
+
+    def forward_recurrent(
+        self,
+        tokens: Tensor,
+        *,
+        mem_in_override: Optional[Tensor] = None,
+        impl: Optional[str] = None,
+        keep_graph: bool = False,
+        exit_depth: Optional[Tensor] = None,
+    ) -> MaglevOutput:
+        """Eq. 10: Q is discarded and P consumes its own ``m_{t-1}``.
+
+        ``mem_in_override`` (B, T, d) replaces the model's own state at every
+        step -- i.e. it is fed directly as ``mem_in``, already shifted. This is
+        what ``test_recurrence_equivalence`` uses to force the two paths to see
+        identical memory. ``keep_graph`` retains the autograd graph across steps,
+        which read-influence Estimator A needs for its truncated rollout.
+        ``exit_depth`` (B, T) gives each token's number of loops (1..n_loops).
+        """
+        b, t = tokens.shape
+        if exit_depth is not None:
+            if exit_depth.shape != (b, t):
+                raise ValueError(
+                    f"exit_depth has shape {tuple(exit_depth.shape)}, expected {(b, t)}"
+                )
+            self._check_exit_range(exit_depth)
+            exit_depth = exit_depth.to(tokens.device)
+        device = tokens.device
+        dtype = self.embed.weight.dtype
+        caches = self.make_caches(b, device=device, dtype=dtype)
+
+        m_prev = torch.zeros(b, 1, self.cfg.d_model, device=device, dtype=dtype)
+        logits_steps: List[Tensor] = []
+        m_steps: List[Tensor] = []
+
+        for step in range(t):
+            mem_t = (
+                mem_in_override[:, step : step + 1]
+                if mem_in_override is not None
+                else m_prev
+            )
+            pos = torch.arange(step, step + 1, device=device)
+            logits_t, m_t, _ = self.forward_decoder(
+                tokens[:, step : step + 1],
+                mem_t,
+                positions=pos,
+                caches=caches,
+                impl=impl,
+                exit_depth=None if exit_depth is None else exit_depth[:, step : step + 1],
+            )
+            logits_steps.append(logits_t)
+            m_steps.append(m_t)
+            m_prev = m_t if keep_graph else m_t.detach()
+
+        return MaglevOutput(
+            logits=torch.cat(logits_steps, dim=1),
+            m=torch.cat(m_steps, dim=1),
+            m_prime=None,
+            aux=(),
+        )
+
+    def forward(self, tokens: Tensor, **kwargs) -> MaglevOutput:
+        return self.forward_train(tokens, **kwargs)
