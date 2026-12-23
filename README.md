@@ -36,10 +36,13 @@ Before submitting, re-check arXiv: this field moves monthly.
 | `rwc/exits.py` | Exit patterns (`pre`, `write`, `carry`, `read`, `all`; forced or random rate), paired evaluation by distance, and memory drift |
 | `rwc/config.py` | New fields `model.n_loops`, `model.memory_gate_source`, `optim.train_exit_rate`, `data.hops_beyond_reach`; the reach check now uses `n_loops * L * (W-1)` |
 | `rwc/data/synthetic.py` | Two-hop with both pairs beyond the reach (`hops_beyond_reach`), which removes the local leak that made A- drop two-hop |
+| `scripts/campaign.py` | The whole study split across several Colab sessions: plan, run a session's share, status, zip, merge, summary |
+| `scripts/make_notebooks.py` | Generates every notebook in `notebooks/` |
+| `notebooks/campaign/` | One notebook per Colab session (`session_K_of_4`) and `merge_results` |
 | `scripts/loop_study.py` | Resumable runner: geometries `ladder`, `loop2`, `loop4`, `deep`; tasks `recall2`, `recall16`, `hop2`; presets `calib`, `pilot`, `main`, `deep`; summary, decision, re-scoring, sharding |
 | `notebooks/01_pilot_T4.ipynb` | Stages 0 and 1 on Colab T4: calibration, then the go/no-go pilot |
 | `notebooks/02_main_study_T4.ipynb` | Stage 2 on Colab T4: main grid and deep |
-| `tests/` | A-'s 157 tests, unchanged, plus 41 in `tests/test_loops.py` |
+| `tests/` | A-'s 157 tests, unchanged, plus 41 in `tests/test_loops.py` and 14 in `tests/test_campaign.py` |
 | `evidence/cpu_checks/` | The CPU checks below: results, training logs and weights; `--summary` rebuilds them |
 
 ## Running
@@ -56,6 +59,32 @@ python scripts/loop_study.py --out-dir runs/calib --summary
 python scripts/loop_study.py --preset pilot --geometries loop2 --task hop2 --out-dir runs/pilot
 python scripts/loop_study.py --out-dir runs/pilot --summary
 ```
+
+## The whole study on several Colab sessions
+
+`scripts/campaign.py` lists every training run of the study once (36 runs, 3000 steps each) and splits them into fixed shares, one per Colab T4 session. Each session has its own notebook in `notebooks/campaign/`.
+
+1. Open `notebooks/campaign/session_1_of_4.ipynb` in Colab (File > Open notebook > GitHub, `Nafis878/NeurIPS-2027`), set the runtime to T4 GPU, and Run all. Do the same with `session_2_of_4` to `session_4_of_4`, each in its own runtime, on one Google account or several.
+2. Each session clones the repository at the tag `campaign-v1`, so every session runs identical code. It trains its share into `MyDrive/NeurIPS-2027/runs/campaign_v1/` and prints progress every 2 minutes.
+3. After a disconnect, crash or stop button, Run all again: finished runs are skipped and an unfinished run resumes from its last checkpoint. Resuming gives the same result as an uninterrupted run (tested: a run stopped at step 62 of 300 and resumed finished with the same accuracy as one never stopped).
+4. The last cell of each session zips its finished runs into `MyDrive/NeurIPS-2027/exports/`. `notebooks/campaign/merge_results.ipynb` reads all sessions, from one Drive or from the zips, and writes the summary.
+
+How the work is split:
+- Each share is about 4.8 h of training at the step costs measured on CPU; the T4 rate is printed after each run.
+- The six pilot runs (two-hop, `res` and `plain`, seeds 0 to 2) are dealt one per session, so every session starts on them.
+- The rest is dealt longest first for an even load, and each session runs its share in priority order.
+- A session refuses to start twice on the same Drive, since two copies would train into the same folders.
+- `PROCS = 2` runs two training processes per T4, because these models leave most of a GPU idle. Set it to 1 if runs slow down a lot.
+
+For a different number of sessions, run `python scripts/make_notebooks.py --sessions N`, commit, and move the tag. The split depends only on N, so all sessions must use the same N from the start.
+
+| priority | runs |
+|---|---|
+| 1 | `loop2`/`hop2`, `res` and `plain`, seeds 0 to 2: the pilot question |
+| 2 | `loop2`/`hop2`, `res_loop1` and `res_rand`, seeds 0 to 2: the two fixes |
+| 3 | calibration, `res`, seed 0: `ladder`/`hop2`, `loop4`/`hop2`, `loop2`/`recall16`, `loop4`/`recall2`, `ladder`/`recall2` |
+| 4 | `loop2`/`hop2`: `res_loop1_rand` seeds 0 to 2, and all five arms at seeds 3 and 4 |
+| 5 | `deep`/`hop2`, `res` and `res_loop1`, seeds 0 to 2: the costliest runs |
 
 ## Stages and decision rules
 
@@ -105,7 +134,7 @@ So the damage comes from **depth mismatch, not missing depth**. Memory written a
 ## Tests
 
 ```bash
-python -m pytest tests -q   # 198 tests, about 30 s on CPU
+python -m pytest tests -q   # 212 tests, about 30 s on CPU
 ```
 
 `tests/test_loops.py` checks the following:

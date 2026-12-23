@@ -268,6 +268,14 @@ def _evaluate(model: MaglevModel, data, n_eval: int, device: torch.device, seed:
     }
 
 
+class InterruptedRun(Exception):
+    """Training was stopped (Ctrl-C, SIGTERM, a Colab interrupt) before its last step.
+
+    The trainer has already saved a checkpoint; no result is written, so the run
+    is not mistaken for a finished one, and re-running resumes it.
+    """
+
+
 def run_cell(cell: Dict[str, Any], out_dir: Path, *, n_eval: int, smoke: bool,
              steps: Optional[int], device: torch.device) -> Dict[str, Any]:
     run_dir = out_dir / cell["name"]
@@ -281,6 +289,11 @@ def run_cell(cell: Dict[str, Any], out_dir: Path, *, n_eval: int, smoke: bool,
     resumed_at = trainer.step if trainer.maybe_resume() else 0
     t0, s0 = time.time(), trainer.step
     trainer.run(quiet=True)
+    if trainer.step < cfg.optim.total_steps:
+        raise InterruptedRun(
+            f"{cell['name']} stopped at step {trainer.step}/{cfg.optim.total_steps}; "
+            "its checkpoint is saved and re-running resumes it"
+        )
     train_s = time.time() - t0
     s_per_step = train_s / max(1, trainer.step - s0)
 
@@ -309,6 +322,8 @@ def run_cell(cell: Dict[str, Any], out_dir: Path, *, n_eval: int, smoke: bool,
     tmp.replace(result)
     if trainer.ckpt_path.exists():
         trainer.ckpt_path.unlink()  # model.pt keeps the weights; optimizer state is not needed
+    if trainer._stop_requested:  # a stop that arrived during evaluation: keep the result, then stop
+        raise InterruptedRun(f"stop requested; {cell['name']} finished and its result is saved")
     return payload
 
 
@@ -591,7 +606,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             break
         if not cached:
             print(f"[{i}/{len(todo)}] {cell['name']} training...", flush=True)
-        r = run_cell(cell, out_dir, n_eval=args.eval_n, smoke=args.smoke, steps=args.steps, device=device)
+        try:
+            r = run_cell(cell, out_dir, n_eval=args.eval_n, smoke=args.smoke, steps=args.steps,
+                         device=device)
+        except InterruptedRun as e:
+            print(f"stopped: {e}", flush=True)
+            return 130
         state = "SOLVED" if r["solved"] else ("learned" if r["learned"] else "at chance")
         print(f"[{i}/{len(todo)}] {r['name']:<28} full-depth acc {r['full_acc_mean']:.3f} {state}"
               f"  [{r['secs'] / 60:.1f} min, {r['s_per_step']:.2f} s/step]", flush=True)
