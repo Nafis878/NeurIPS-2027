@@ -65,7 +65,7 @@ python scripts/loop_study.py --out-dir runs/pilot --summary
 `scripts/campaign.py` lists every training run of the study once (36 runs, 3000 steps each) and splits them into fixed shares, one per Colab T4 session. Each session has its own notebook in `notebooks/campaign/`.
 
 1. Open `notebooks/campaign/session_1_of_4.ipynb` in Colab (File > Open notebook > GitHub, `Nafis878/NeurIPS-2027`), set the runtime to T4 GPU, and Run all. Do the same with `session_2_of_4` to `session_4_of_4`, each in its own runtime, on one Google account or several.
-2. Each session clones the repository at the tag `campaign-v1`, so every session runs identical code. It trains its share into `MyDrive/NeurIPS-2027/runs/campaign_v1/` and prints progress every 2 minutes.
+2. Each session clones the repository and checks out the frozen branch `campaign-v1`, so every session runs identical code. Don't push to that branch while a campaign runs; the status warns if finished runs come from different commits. It trains its share into `MyDrive/NeurIPS-2027/runs/campaign_v1/` and prints progress every 2 minutes.
 3. After a disconnect, crash or stop button, Run all again: finished runs are skipped and an unfinished run resumes from its last checkpoint. Resuming gives the same result as an uninterrupted run (tested: a run stopped at step 62 of 300 and resumed finished with the same accuracy as one never stopped).
 4. The last cell of each session zips its finished runs into `MyDrive/NeurIPS-2027/exports/`. `notebooks/campaign/merge_results.ipynb` reads all sessions, from one Drive or from the zips, and writes the summary.
 
@@ -76,7 +76,7 @@ How the work is split:
 - A session refuses to start twice on the same Drive, since two copies would train into the same folders.
 - `PROCS = 2` runs two training processes per T4, because these models leave most of a GPU idle. Set it to 1 if runs slow down a lot.
 
-For a different number of sessions, run `python scripts/make_notebooks.py --sessions N`, commit, and move the tag. The split depends only on N, so all sessions must use the same N from the start.
+For a different number of sessions, run `python scripts/make_notebooks.py --sessions N`, commit, and point the `campaign-v1` branch at that commit (or start a `campaign-v2`). The split depends only on N, so all sessions must use the same N from the start.
 
 | priority | runs |
 |---|---|

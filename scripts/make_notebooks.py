@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 
 REPO_URL = "https://github.com/Nafis878/NeurIPS-2027.git"
-TAG = "campaign-v1"
+TAG = "campaign-v1"  # a frozen branch: every session checks it out
 
 def md(s): return {"cell_type": "markdown", "metadata": {}, "source": s.strip("\n").splitlines(True)}
 def code(s): return {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": s.strip("\n").splitlines(True)}
@@ -227,8 +227,8 @@ code("""
 REPO = "/content/NeurIPS-2027"
 if not os.path.isdir(REPO + "/.git"):
     !git clone -q <<REPO_URL>> {REPO}
-!git -C {REPO} fetch -q --tags --force
-!git -C {REPO} checkout -q {CODE_VERSION}
+!git -C {REPO} fetch -q origin {CODE_VERSION}
+!git -C {REPO} checkout -q -B {CODE_VERSION} FETCH_HEAD
 %cd {REPO}
 !git log -1 --format="code: %h (%cd)" --date=short
 """),
@@ -251,13 +251,13 @@ This notebook trains **its own share** of the whole study: 36 training runs of 3
 - **To stop:** press the stop button. Each run saves a checkpoint first, and the next Run all resumes it.
 - **At the end** the last cell zips this session's results into `MyDrive/NeurIPS-2027/exports/`. If your sessions run on different Google accounts, put every zip in one account's `exports/` folder and run `merge_results.ipynb` there.
 
-Every session checks out the same code version (`CODE_VERSION`), so results from different sessions are comparable. Don't change `N_SESSIONS` once the campaign has started: it decides which runs belong to which session.
+Every session checks out the same frozen code version, the branch `CODE_VERSION`, so results from different sessions are comparable. The status warns if finished runs ever come from different commits. Don't change `N_SESSIONS` once the campaign has started: it decides which runs belong to which session.
 """, K=k, N=n))
     settings = code(_fill("""
 SESSION = <<K>>              # this notebook's share
 N_SESSIONS = <<N>>           # sessions running the campaign: the SAME number in every notebook
 PROCS = 2                    # training processes on this T4; 2 uses the GPU better, 1 if it slows a lot
-CODE_VERSION = "<<TAG>>"     # git tag that every session runs
+CODE_VERSION = "<<TAG>>"     # frozen branch that every session runs
 """, K=k, N=n, TAG=TAG))
     setup = [code(_fill("".join(c["source"]), REPO_URL=REPO_URL)) for c in CAMPAIGN_SETUP]
     return nb([

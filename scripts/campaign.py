@@ -386,6 +386,19 @@ def status(sessions: int, out_dir: Path) -> None:
                 print(f"    partial  {c['name']:<36} {_progress(out_dir, c)}")
             else:
                 print(f"    pending  {c['name']}")
+    commits: Dict[str, int] = {}
+    for f in out_dir.glob("*/result.json"):
+        try:
+            c = json.loads(f.read_text(encoding="utf-8")).get("git_commit") or "unknown"
+        except (OSError, ValueError):
+            continue
+        commits[c] = commits.get(c, 0) + 1
+    if len(commits) > 1:
+        print("\nWARNING: finished runs come from different code commits: "
+              + ", ".join(f"{c[:8]} ({n} runs)" for c, n in sorted(commits.items(), key=lambda kv: -kv[1]))
+              + ". Every session should check out the same CODE_VERSION.")
+    elif commits:
+        print(f"\nall finished runs from commit {next(iter(commits))[:8]}")
     fails = sorted((out_dir / "_failures").glob("*.txt")) if (out_dir / "_failures").exists() else []
     if fails:
         print(f"\n{len(fails)} failed run(s): " + ", ".join(f.stem for f in fails))
