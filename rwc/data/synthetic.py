@@ -74,6 +74,8 @@ class ProbeBatch(NamedTuple):
     answer_idx: Tensor  # (B,) index into targets holding the retrieved token
     distance: Tensor  # (B,) retrieval distance, the figure x-axis
     loss_mask: Tensor  # (B, T) bool, positions contributing to CE
+    # two_hop only: distance of the second pair (B -> C) from the query.
+    hop2_distance: Optional[Tensor] = None
 
 
 class SyntheticGenerator:
@@ -163,8 +165,9 @@ class SyntheticGenerator:
             [self.distances[(offset + i) % len(self.distances)] for i in range(batch_size)]
         )
 
+        hop2 = None
         if self.task == "two_hop":
-            self._plant_two_hop(tokens, dist, g)
+            hop2 = self._plant_two_hop(tokens, dist, g)
         else:
             self._plant_needle(tokens, dist, g)
 
@@ -184,6 +187,7 @@ class SyntheticGenerator:
             answer_idx=answer_idx,
             distance=dist,
             loss_mask=loss_mask,
+            hop2_distance=hop2,
         )
 
     def _plant_needle(self, tokens: Tensor, dist: Tensor, g: torch.Generator) -> None:
@@ -219,7 +223,7 @@ class SyntheticGenerator:
             tokens[i, q + 1] = v.key_lo + needle_key
             tokens[i, q + 2] = v.value_lo + needle_val
 
-    def _plant_two_hop(self, tokens: Tensor, dist: Tensor, g: torch.Generator) -> None:
+    def _plant_two_hop(self, tokens: Tensor, dist: Tensor, g: torch.Generator) -> Tensor:
         """``... [A, B] ... [B, C] ... [QUERY, A, C]``: two chained memory reads.
 
         The reported distance is the *farther* hop, since that is the binding
@@ -229,12 +233,16 @@ class SyntheticGenerator:
         b = tokens.shape[0]
         q = self.query_pos
 
+        hop2 = torch.zeros(b, dtype=torch.long)
+        lo = self.model.local_reach + 1 if self.data.hops_beyond_reach else 2
+
         for i in range(b):
             d1 = int(dist[i])
             # Second hop sits strictly between the two slots of the first hop
-            # and the query: d2 in [2, d1-2], so p2 >= p1+2 and the pairs never
+            # and the query: d2 in [lo, d1-2], so p2 >= p1+2 and the pairs never
             # overlap. An overlap would silently truncate the A->B edge.
-            d2 = int(torch.randint(2, max(3, d1 - 1), (1,), generator=g))
+            d2 = int(torch.randint(lo, max(lo + 1, d1 - 1), (1,), generator=g))
+            hop2[i] = d2
             p1, p2 = q - d1, q - d2
             assert p2 >= p1 + 2, f"two-hop pairs overlap at d1={d1}, d2={d2}"
             ids = _distinct(
@@ -264,6 +272,7 @@ class SyntheticGenerator:
             tokens[i, q] = v.QUERY
             tokens[i, q + 1] = v.key_lo + a
             tokens[i, q + 2] = v.value_lo + c
+        return hop2
 
     # ---- evaluation sets --------------------------------------------------
 

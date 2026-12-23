@@ -303,6 +303,13 @@ class DataConfig:
     # positions are unpredictable noise, so answer-only is far faster to learn
     # and is what the short CPU gate tests use.
     loss_on_answer_only: bool = False
+    # two_hop only. A-'s generator draws the second pair's distance d2 from
+    # [2, d1-2], so B -> C often sits inside the local reach of the query and only
+    # ONE memory read is needed (A- measured the answer locally reachable in
+    # 54.9% of instances and excluded the probe). With this flag d2 is drawn
+    # from [local_reach+1, d1-2]: both pairs lie beyond the reach, the answer
+    # needs two chained reads from memory, and the probe is valid.
+    hops_beyond_reach: bool = False
 
     # -- lm --
     shard_dir: Optional[str] = None
@@ -346,6 +353,16 @@ class DataConfig:
                         f"delayed_recall distances {short} are within the stacked "
                         f"local reach n_loops*L*(W-1)={reach}; the fact must be "
                         "outside the window on every layer of every loop, not just one"
+                    )
+            if self.hops_beyond_reach:
+                if self.task != "two_hop":
+                    raise ConfigError("data.hops_beyond_reach applies to task='two_hop' only")
+                need = model.local_reach + 3
+                short = [d for d in self.distances if d < need]
+                if short:
+                    raise ConfigError(
+                        f"two_hop with hops_beyond_reach needs every distance >= local reach + 3 "
+                        f"= {need}, so the second pair fits beyond the reach; got {short}"
                     )
             if min(self.n_keys, self.n_values, self.n_filler) <= 0:
                 raise ConfigError("n_keys, n_values and n_filler must be positive")

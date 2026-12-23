@@ -346,3 +346,80 @@ def test_conditions_and_drift_run(tmp_path) -> None:
     none = memory_drift(t.model, t.data, scope="write", exit_loop=c.model.n_loops,
                         n_per_distance=8, batch_size=8)
     assert max(none["12"]) == 0.0
+
+
+# --------------------------------------------------------------------------
+# Two-hop with both pairs beyond the reach
+# --------------------------------------------------------------------------
+
+
+def _hop_gen(beyond: bool, distances=(12, 16, 24, 32)):
+    model = cfg(n_layers=1, decoder_pattern="S", prefiller_pattern="S", n_loops=2,
+                max_seq_len=48, vocab_size=64)
+    data = DataConfig(task="two_hop", seq_len=48, distances=list(distances), n_keys=16,
+                      n_values=16, n_filler=16, n_distractors=2, loss_on_answer_only=True,
+                      hops_beyond_reach=beyond)
+    data.validate(model)
+    return SyntheticGenerator(data, model, seed=5), model
+
+
+def test_two_hop_beyond_reach_places_both_pairs_outside_it() -> None:
+    gen, model = _hop_gen(True)
+    reach, q, v = model.local_reach, gen.query_pos, gen.vocab
+    b = gen.batch(0, 64)
+    assert b.hop2_distance is not None
+    assert int(b.hop2_distance.min()) > reach
+    for i in range(64):
+        d1, d2 = int(b.distance[i]), int(b.hop2_distance[i])
+        assert d2 <= d1 - 2
+        a, bb, c = int(b.tokens[i, q - d1]), int(b.tokens[i, q - d1 + 1]), int(b.tokens[i, q - d2 + 1])
+        assert int(b.tokens[i, q - d2]) == bb           # B -> C starts with B
+        assert int(b.tokens[i, q + 1]) == a             # query asks for A
+        assert int(b.tokens[i, q + 2]) == c and v.value_lo <= c < v.filler_lo
+
+
+def test_default_two_hop_still_leaks_within_reach() -> None:
+    """Without the flag the second pair can sit inside the reach (A-'s generator)."""
+    gen, model = _hop_gen(False)
+    b = gen.batch(0, 256)
+    assert int(b.hop2_distance.min()) <= model.local_reach
+
+
+def test_two_hop_scopes_cover_both_pairs() -> None:
+    gen, _ = _hop_gen(True)
+    b = gen.batch(0, 8)
+    q = gen.query_pos
+    for i in range(8):
+        d1, d2 = int(b.distance[i]), int(b.hop2_distance[i])
+        w = scope_mask(b, "write", gen.seq_len)[i].nonzero().flatten().tolist()
+        assert w == sorted([q - d1, q - d1 + 1, q - d2, q - d2 + 1])
+        carry = scope_mask(b, "carry", gen.seq_len)[i]
+        assert not carry[q - d2] and not carry[q - d2 + 1] and int(carry.sum()) == d1 - 4
+
+
+def test_hops_beyond_reach_is_validated() -> None:
+    model = cfg(n_layers=1, decoder_pattern="S", prefiller_pattern="S", n_loops=2,
+                max_seq_len=48, vocab_size=64)
+    bad = DataConfig(task="two_hop", seq_len=48, distances=[8, 16], n_keys=16, n_values=16,
+                     n_filler=16, n_distractors=2, hops_beyond_reach=True)
+    with pytest.raises(ConfigError):
+        bad.validate(model)
+    with pytest.raises(ConfigError):
+        dataclasses.replace(bad, task="delayed_recall", distances=[12, 16]).validate(model)
+
+
+def test_two_hop_split_write_scopes() -> None:
+    from rwc.exits import HOP_SCOPES
+    gen, _ = _hop_gen(True)
+    b = gen.batch(0, 8)
+    q = gen.query_pos
+    w = scope_mask(b, "write", gen.seq_len)
+    w1, w2 = (scope_mask(b, s, gen.seq_len) for s in HOP_SCOPES)
+    assert torch.equal(w1 | w2, w) and not (w1 & w2).any()
+    for i in range(8):
+        assert w1[i].nonzero().flatten().tolist() == [q - int(b.distance[i]), q - int(b.distance[i]) + 1]
+    names = [c.name for c in default_conditions(2, rates=(0.5,), two_hop=True)]
+    assert "write1@1" in names and "write2@1" in names
+    gen1, b1 = _probe()
+    with pytest.raises(ValueError):
+        scope_mask(b1, "write2", gen1.seq_len)

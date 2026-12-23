@@ -1,0 +1,91 @@
+3 finished cells in evidence/cpu_checks
+
+=== loop2/recall2 (geometry/task): 1 layer(s) x 2 loop(s), reach 6, distances [8, 12, 16, 24], chance 0.500, 256 eval sequences per distance
+
+1. Did the full-depth model learn? (deployed accuracy, all loops)
+   arm               solved  D  8  D 12  D 16  D 24   min/run, s/step
+   res               1/1     1.00  1.00  1.00  1.00   8, 0.30
+
+2. Accuracy drop from early exits (full - exit), mean over SOLVED seeds; [min, max] over seeds. With no solved seed, seeds that learned (above chance) are shown, marked PROVISIONAL.
+   -- res: 1 solved seed(s)
+      condition                  D8              D12              D16              D24   dNLL@Dmax
+      pre@1        +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      write@1      +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      carry@1      +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      read@1       +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      all@1        +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      carry~0.25   +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      carry~0.5    +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      carry~0.75   +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      carry~1      +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      all~0.25     +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      all~0.5      +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      all~0.75     +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+      all~1        +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00]   +0.000
+
+3. Verdict (solved >= 0.95 at every distance; effect = drop >= 0.1; growth = extra drop >= 0.1 at Dmax vs Dmin)
+   res             UNINFORMATIVE: effect: none; grows with distance: no; control pre@1 max drop +0.000; all@1 max drop +0.000
+   DECISION: uninformative: no exit hurts, not even stopping every token after loop 1, so this task does not need the extra loops and exits cannot be judged on it. Use a task that needs depth or punishes mismatch (calib tries hop2 and more loops).
+
+4. Memory drift ||m_exit - m_full|| / ||m_full|| at the answer position (solved seeds, else all)
+   res             all@1    D8:0.250  D12:0.268  D16:0.270  D24:0.282
+   res             carry@1  D8:0.239  D12:0.261  D16:0.261  D24:0.273
+   res             write@1  D8:0.029  D12:0.027  D16:0.028  D24:0.026
+
+=== loop2/recall16 (geometry/task): 1 layer(s) x 2 loop(s), reach 6, distances [8, 12, 16, 24], chance 0.062, 256 eval sequences per distance
+
+1. Did the full-depth model learn? (deployed accuracy, all loops)
+   arm               solved  D  8  D 12  D 16  D 24   min/run, s/step
+   res               0/1     0.09  0.06  0.04  0.05   24, 0.94
+
+2. Accuracy drop from early exits (full - exit), mean over SOLVED seeds; [min, max] over seeds. With no solved seed, seeds that learned (above chance) are shown, marked PROVISIONAL.
+   -- res: 0 solved seed(s)
+      no seed above chance: exits cannot be judged on a model that never learned the task
+
+3. Verdict (solved >= 0.8 at every distance; effect = drop >= 0.1; growth = extra drop >= 0.1 at Dmax vs Dmin)
+   res             NO SOLVED SEED
+   DECISION: undecided: the identity-path arm never learned the task at full depth, so this says nothing about exits yet. Train longer (--steps) or use a geometry/task that the calib preset shows it can learn.
+
+4. Memory drift ||m_exit - m_full|| / ||m_full|| at the answer position (solved seeds, else all)
+   res             all@1    D8:0.084  D12:0.084  D16:0.084  D24:0.084
+   res             carry@1  D8:0.021  D12:0.021  D16:0.021  D24:0.021
+   res             write@1  D8:0.000  D12:0.000  D16:0.000  D24:0.000
+
+=== loop2/hop2 (geometry/task): 1 layer(s) x 2 loop(s), reach 6, distances [12, 16, 24, 32], chance 0.062, 256 eval sequences per distance
+
+1. Did the full-depth model learn? (deployed accuracy, all loops)
+   arm               solved  D 12  D 16  D 24  D 32   min/run, s/step
+   res               0/1     0.98  0.89  0.74  0.54   7, 0.27
+
+2. Accuracy drop from early exits (full - exit), mean over SOLVED seeds; [min, max] over seeds. With no solved seed, seeds that learned (above chance) are shown, marked PROVISIONAL.
+   -- res: 1 LEARNED BUT UNSOLVED (PROVISIONAL) seed(s)
+      condition                 D12              D16              D24              D32   dNLL@Dmax
+      pre@1        +0.000 [+0.00,+0.00] -0.008 [-0.01,-0.01] -0.008 [-0.01,-0.01] +0.000 [+0.00,+0.00]   +0.000
+      write@1      +0.258 [+0.26,+0.26] +0.156 [+0.16,+0.16] +0.078 [+0.08,+0.08] +0.098 [+0.10,+0.10]   +0.431
+      write1@1     +0.000 [+0.00,+0.00] -0.008 [-0.01,-0.01] -0.004 [-0.00,-0.00] +0.000 [+0.00,+0.00]   +0.001
+      write2@1     +0.258 [+0.26,+0.26] +0.160 [+0.16,+0.16] +0.078 [+0.08,+0.08] +0.098 [+0.10,+0.10]   +0.430
+      carry@1      +0.012 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.000 [+0.00,+0.00]   +0.103
+      read@1       +0.000 [+0.00,+0.00] +0.000 [+0.00,+0.00] -0.004 [-0.00,-0.00] +0.000 [+0.00,+0.00]   -0.001
+      all@1        +0.008 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.000 [+0.00,+0.00]   +0.114
+      carry~0.25   +0.023 [+0.02,+0.02] +0.020 [+0.02,+0.02] -0.004 [-0.00,-0.00] +0.020 [+0.02,+0.02]   +0.065
+      carry~0.5    +0.031 [+0.03,+0.03] +0.016 [+0.02,+0.02] +0.016 [+0.02,+0.02] -0.016 [-0.02,-0.02]   +0.054
+      carry~0.75   +0.043 [+0.04,+0.04] +0.016 [+0.02,+0.02] +0.012 [+0.01,+0.01] -0.004 [-0.00,-0.00]   +0.126
+      carry~1      +0.012 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.000 [+0.00,+0.00]   +0.103
+      all~0.25     +0.039 [+0.04,+0.04] +0.035 [+0.04,+0.04] +0.023 [+0.02,+0.02] +0.004 [+0.00,+0.00]   +0.126
+      all~0.5      +0.062 [+0.06,+0.06] +0.020 [+0.02,+0.02] +0.027 [+0.03,+0.03] -0.004 [-0.00,-0.00]   +0.141
+      all~0.75     +0.043 [+0.04,+0.04] +0.031 [+0.03,+0.03] +0.008 [+0.01,+0.01] +0.020 [+0.02,+0.02]   +0.183
+      all~1        +0.008 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.012 [+0.01,+0.01] +0.000 [+0.00,+0.00]   +0.114
+
+3. Verdict (solved >= 0.8 at every distance; effect = drop >= 0.1; growth = extra drop >= 0.1 at Dmax vs Dmin)
+   res             PROVISIONAL MISMATCH: effect: write@1; grows with distance: no; control pre@1 max drop +0.000; all@1 max drop +0.012
+   DECISION: PROVISIONAL (no seed reached the solved bar; read from seeds that learned): GO (mismatch): exits on the fact or carry tokens hurt, but stopping EVERY token after loop 1 does not, so the damage comes from depth inconsistency between writers and readers, not missing depth, though the damage does not grow with distance. Run the main preset next.
+
+4. Memory drift ||m_exit - m_full|| / ||m_full|| at the answer position (solved seeds, else all)
+   res             all@1    D12:0.165  D16:0.160  D24:0.165  D32:0.157
+   res             carry@1  D12:0.140  D16:0.151  D24:0.164  D32:0.160
+   res             write@1  D12:0.314  D16:0.227  D24:0.156  D32:0.124
+
+Summary
+   loop2/recall2: uninformative: no exit hurts, not even stopping every token after loop 1, so this task does not need the extra loops and exits cannot be judged on it. Use a task that needs depth or punishes mismatch (calib tries hop2 and more loops).
+   loop2/recall16: undecided: the identity-path arm never learned the task at full depth, so this says nothing about exits yet. Train longer (--steps) or use a geometry/task that the calib preset shows it can learn.
+   loop2/hop2: PROVISIONAL (no seed reached the solved bar; read from seeds that learned): GO (mismatch): exits on the fact or carry tokens hurt, but stopping EVERY token after loop 1 does not, so the damage comes from depth inconsistency between writers and readers, not missing depth, though the damage does not grow with distance. Run the main preset next.

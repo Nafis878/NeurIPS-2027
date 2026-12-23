@@ -19,7 +19,10 @@ fact (key at ``p = q - D``, value at ``p + 1``):
 
     pre    0 .. p-1        tokens before the fact: a control, should not matter
     write  p, p+1          the tokens whose memory write first holds the fact
+                           (two_hop: both pairs, A -> B at p and B -> C at q - d2;
+                           write1 and write2 split them)
     carry  p+2 .. q-1      tokens that only have to keep the fact in memory
+                           (two_hop: excluding the second pair)
     read   q, q+1          the query block; the answer is predicted at q+1
     all    every position
 """
@@ -36,6 +39,7 @@ from .data.synthetic import ProbeBatch, SyntheticGenerator
 
 __all__ = [
     "SCOPES",
+    "HOP_SCOPES",
     "ExitCondition",
     "scope_mask",
     "forced_exit_depth",
@@ -47,6 +51,7 @@ __all__ = [
 ]
 
 SCOPES = ("pre", "write", "carry", "read", "all")
+HOP_SCOPES = ("write1", "write2")  # two_hop only: the A -> B pair, the B -> C pair
 
 
 @dataclass(frozen=True)
@@ -85,17 +90,28 @@ def scope_mask(batch: ProbeBatch, scope: str, seq_len: int) -> Tensor:
     if batch.tokens.shape[1] != seq_len:
         raise ValueError(f"batch has length {batch.tokens.shape[1]}, expected {seq_len}")
     q, p, pos = _positions(batch, seq_len)
+    facts = (pos == p) | (pos == p + 1)
+    if batch.hop2_distance is not None:  # two_hop: the second pair B -> C is a fact too
+        p2 = (q - batch.hop2_distance).view(-1, 1)
+        facts = facts | (pos == p2) | (pos == p2 + 1)
     if scope == "write":
-        return (pos == p) | (pos == p + 1)
+        return facts
+    if scope in HOP_SCOPES:
+        if batch.hop2_distance is None:
+            raise ValueError(f"scope {scope!r} needs a two_hop batch")
+        if scope == "write1":
+            return (pos == p) | (pos == p + 1)
+        p2 = (q - batch.hop2_distance).view(-1, 1)
+        return (pos == p2) | (pos == p2 + 1)
     if scope == "carry":
-        return (pos >= p + 2) & (pos < q)
+        return (pos >= p + 2) & (pos < q) & ~facts
     if scope == "read":
         return ((pos == q) | (pos == q + 1)).expand(batch.tokens.shape[0], -1)
     if scope == "pre":
         return pos < p
     if scope == "all":
         return torch.ones_like(batch.tokens, dtype=torch.bool)
-    raise ValueError(f"unknown scope {scope!r}; expected one of {SCOPES}")
+    raise ValueError(f"unknown scope {scope!r}; expected one of {SCOPES + HOP_SCOPES}")
 
 
 def forced_exit_depth(
@@ -138,10 +154,12 @@ def sample_train_exit_depth(
     return random_exit_depth(mask, rate, n_loops, g)
 
 
-def default_conditions(n_loops: int, rates: Sequence[float] = (0.25, 0.5, 0.75, 1.0)) -> List[ExitCondition]:
+def default_conditions(
+    n_loops: int, rates: Sequence[float] = (0.25, 0.5, 0.75, 1.0), *, two_hop: bool = False
+) -> List[ExitCondition]:
     """Full depth; every scope at every shallower exit loop; random-rate sweeps."""
     out = [ExitCondition()]
-    for scope in SCOPES:
+    for scope in SCOPES + (HOP_SCOPES if two_hop else ()):
         for k in range(1, n_loops):
             out.append(ExitCondition(scope=scope, exit_loop=k))
     for scope in ("carry", "all"):

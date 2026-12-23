@@ -34,11 +34,13 @@ Before submitting, re-check arXiv: this field moves monthly.
 | `rwc/` | A-'s code (model, data, trainer, analysis), copied from Nafis878/A- at commit `ea342e2`, plus the extension below |
 | `rwc/model/maglev.py` | `n_loops`: the decoder stack looped with tied weights, per-(loop, layer) K/V caches, per-token `exit_depth` with copy-on-exit, and the `loop1` gate |
 | `rwc/exits.py` | Exit patterns (`pre`, `write`, `carry`, `read`, `all`; forced or random rate), paired evaluation by distance, and memory drift |
-| `rwc/config.py` | New fields `model.n_loops`, `model.memory_gate_source`, `optim.train_exit_rate`; the reach check now uses `n_loops * L * (W-1)` |
-| `scripts/loop_study.py` | Resumable runner: presets `pilot`, `main`, `breadth`, `deep`, with summary, decision, re-scoring and sharding |
-| `notebooks/01_pilot_T4.ipynb` | Stage 1 on Colab T4: the go/no-go pilot |
-| `notebooks/02_main_study_T4.ipynb` | Stage 2 on Colab T4: main grid, breadth and deep |
-| `tests/` | A-'s 157 tests, unchanged, plus 36 in `tests/test_loops.py` |
+| `rwc/config.py` | New fields `model.n_loops`, `model.memory_gate_source`, `optim.train_exit_rate`, `data.hops_beyond_reach`; the reach check now uses `n_loops * L * (W-1)` |
+| `rwc/data/synthetic.py` | Two-hop with both pairs beyond the reach (`hops_beyond_reach`), which removes the local leak that made A- drop two-hop |
+| `scripts/loop_study.py` | Resumable runner: geometries `ladder`, `loop2`, `loop4`, `deep`; tasks `recall2`, `recall16`, `hop2`; presets `calib`, `pilot`, `main`, `deep`; summary, decision, re-scoring, sharding |
+| `notebooks/01_pilot_T4.ipynb` | Stages 0 and 1 on Colab T4: calibration, then the go/no-go pilot |
+| `notebooks/02_main_study_T4.ipynb` | Stage 2 on Colab T4: main grid and deep |
+| `tests/` | A-'s 157 tests, unchanged, plus 41 in `tests/test_loops.py` |
+| `evidence/cpu_checks/` | The CPU checks below: results, training logs and weights; `--summary` rebuilds them |
 
 ## Running
 
@@ -49,21 +51,52 @@ Before submitting, re-check arXiv: this field moves monthly.
 ```bash
 pip install -r requirements.txt
 python -m pytest tests -q
-python scripts/loop_study.py --preset pilot --out-dir runs/pilot --plan
-python scripts/loop_study.py --preset pilot --out-dir runs/pilot
+python scripts/loop_study.py --preset calib --out-dir runs/calib
+python scripts/loop_study.py --out-dir runs/calib --summary
+python scripts/loop_study.py --preset pilot --geometries loop2 --task hop2 --out-dir runs/pilot
 python scripts/loop_study.py --out-dir runs/pilot --summary
 ```
 
 ## Stages and decision rules
 
-1. **Pilot** (`pilot`: `plain` and `res`, 3 seeds). GO if, on `res` seeds that solve the task at full depth (at least 0.95 at every distance), `write@1` or `carry@1` exits cost at least 10 accuracy points, and that cost is at least 10 points larger at distance 48 than at 16. These thresholds are a go/no-go read, not a test. The runner prints the decision.
-2. **Main grid** (`main`: 5 arms, 5 seeds), **breadth** (16 values, 4 distractors), **deep** (two layers per loop).
+Exits can only be judged where two things hold, and the runner checks both: the full-depth model solved the task, and the task needs the extra loops. If stopping **every** token after loop 1 (`all@1`) costs nothing, no exit can hurt, and the verdict is "uninformative", not "no effect".
+
+0. **Calibration** (`calib`: `res`, seed 0, 3000 steps). It searches geometry/task combinations for one that is both solved and needs depth, most promising first.
+1. **Pilot** (`pilot`: `plain` and `res`, 3 seeds) on a combination that passed. GO if, on solved `res` seeds, `write@1` or `carry@1` exits cost at least 10 accuracy points, and at least 10 points more at the longest distance than the shortest. These thresholds are a go/no-go read, not a test, and the runner prints the decision.
+2. **Main grid** (`main`: 5 arms, 5 seeds) and **deep** (two layers per loop).
 3. **Not built yet:** a real-model check, with early exits on Ouro-1.4B on a needle task scored by distance, and learned halting policies (Clepsydra's code is not on GitHub). Build these only after stage 1 says GO.
+
+### What the CPU checks found so far
+
+Identity-path arm, seed 0, 1500 steps, 2 CPU cores (files in `evidence/cpu_checks/`):
+
+| geometry / task | full-depth accuracy | `all@1` cost | reading |
+|---|---|---|---|
+| `loop2` / `recall2` (A-'s ladder task, one block looped twice) | 1.00 at every distance | 0.000 | learned, but the second loop is not needed: uninformative |
+| `loop4` / `recall2` (distances 16 to 48) | at chance (loss 0.693 = ln 2) | - | not learned in 1500 steps |
+| `loop2` / `recall16` (16 values, 2 distractors) | 0.04 to 0.09 (chance 0.06) | - | not learned in 1500 steps; A-'s untied two-layer model reached 0.85 to 0.95 |
+
+| `loop2` / `hop2` (two-hop, both pairs beyond reach, 16 values) | 0.98, 0.89, 0.74, 0.54 at D12, D16, D24, D32 (chance 0.06) | 0.012 | learned; **partial exits hurt** (below) |
+
+In the `loop2` / `recall2` run, exits moved the memory 25 to 28% (relative norm at the answer position, `carry@1` and `all@1`) without changing a single answer. A one-bit fact survives that drift. Hence `hop2`: two chained facts, both beyond the reach.
+
+**First informative result (`loop2` / `hop2`, one seed, 1500 steps, not yet at the 0.80 solved bar at D24 and D32, so provisional).** Accuracy drop against full depth, D12 / D16 / D24 / D32, 256 sequences per distance:
+
+| exit | drop | reading |
+|---|---|---|
+| `write2@1`: the B -> C pair stops after loop 1 | 0.26 / 0.16 / 0.08 / 0.10 | where the second fact meets the stored first, a shallow write breaks retrieval |
+| `write1@1`: the A -> B pair stops after loop 1 | 0.00 / -0.01 / 0.00 / 0.00 | harmless |
+| `read@1`: the question stops after loop 1 | 0.00 / 0.00 / 0.00 / 0.00 | a shallow reader reads full-depth memory fine |
+| `carry@1` | 0.01 / 0.01 / 0.01 / 0.00 | carrying at shallow depth is harmless |
+| `all@1`: every token stops after loop 1 | 0.01 / 0.01 / 0.01 / 0.00 | uniform shallow depth is harmless |
+
+So the damage comes from **depth mismatch, not missing depth**. Memory written at loop 1 by the token that composes the two facts breaks a reader that runs both loops, while a model run at loop 1 throughout is fine. The damage shrinks with distance, which goes against H2. That suggests two new hypotheses for the main grid. **H5:** partial exits are worse than uniform shallow depth. **H6:** the damage sits at composition tokens. Both need 3+ seeds and a solved model before they count.
+
 
 ## Design choices
 
-- **Geometry.** One shared block (d=128, 4 heads, window 4) looped 4 times. Looping multiplies local reach: each sliding layer is applied once per loop over its own per-loop K/V, so reach is `n_loops * L * (W-1)` = 12. The distances 16, 24, 32 and 48 are 1.33 to 4 times that, the same ratio as A-'s ladder. The data generator refuses any distance inside the reach, so the fact can only come back through memory. `deep` uses two layers per loop: reach 24, distances 32 to 96.
-- **Task.** Delayed recall as in A-'s ladder: 2 values (chance 0.5), answer-only loss, trained through the recurrence (BPTT), 1500 steps, batch 32. `breadth` uses 16 values and 4 distractors.
+- **Geometry.** Looping multiplies local reach: each sliding layer is applied once per loop over its own per-loop K/V, so reach is `n_loops * L * (W-1)`. Every geometry probes at 1.33 to 4 times its reach, the same ratio as A-'s ladder, and the data generator refuses any distance inside the reach, so the fact can only come back through memory. `loop2` (one block, window 4, looped twice) has the ladder's depth, reach (6) and distances (8 to 24); `loop4` has reach 12; `deep` (two layers looped 4 times) has reach 24.
+- **Tasks.** As in A-: answer-only loss, trained through the recurrence (BPTT), batch 32. `recall2` is the ladder task (2 values, chance 0.5). `recall16` is A-'s breadth setting (16 values, 2 distractor pairs). `hop2` is two-hop recall with 16 values and both pairs beyond the reach.
 - **Forced exits.** Exits are imposed, not chosen by a policy, so what an exit does is measured apart from how good a policy is. Random-rate conditions (`carry~0.5`, `all~0.5`, ...) mimic the exit pattern a halting policy would produce.
 - **Copy-on-exit.** An exited token keeps its state, writes memory from it, and at deeper loops shows later tokens the K/V it produced in its last loop. Exited tokens still go through the deeper blocks, with the result discarded, so the batch stays rectangular. This costs compute and changes no result.
 - **Paired evaluation.** Every condition is scored on the same fixed evaluation sequences (256 per distance by default). Both accuracy and answer NLL are reported, since NLL is the finer signal on a 2-value task.
@@ -72,7 +105,7 @@ python scripts/loop_study.py --out-dir runs/pilot --summary
 ## Tests
 
 ```bash
-python -m pytest tests -q   # 193 tests, about 30 s on CPU
+python -m pytest tests -q   # 198 tests, about 30 s on CPU
 ```
 
 `tests/test_loops.py` checks the following:
@@ -85,4 +118,5 @@ python -m pytest tests -q   # 193 tests, about 30 s on CPU
 - The reach check uses the loop count.
 - Exit regions land on the right tokens.
 - Training exits are reproducible.
+- Beyond-reach two-hop places both pairs outside the reach.
 - The new evaluator agrees with A-'s deployed evaluation.
