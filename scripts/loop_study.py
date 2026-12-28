@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import platform
 import math
 import subprocess
 import sys
@@ -313,6 +314,7 @@ def run_cell(cell: Dict[str, Any], out_dir: Path, *, n_eval: int, smoke: bool,
         "s_per_step": s_per_step, "secs": time.time() - started,
         "device": str(device), "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
         "git_commit": _git_commit(), "n_eval_per_distance": n_eval,
+        "torch": torch.__version__, "python": platform.python_version(),
         "config": cfg.to_dict(),
         **ev,
     }

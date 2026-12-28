@@ -29,6 +29,9 @@ Before submitting, re-check arXiv: this field moves monthly.
 
 ## What is in the repository
 
+To rebuild any result or add an experiment, start with [REPRODUCE.md](REPRODUCE.md).
+
+
 | Path | What it is |
 |---|---|
 | `rwc/` | A-'s code (model, data, trainer, analysis), copied from Nafis878/A- at commit `ea342e2`, plus the extension below |
@@ -37,12 +40,14 @@ Before submitting, re-check arXiv: this field moves monthly.
 | `rwc/config.py` | New fields `model.n_loops`, `model.memory_gate_source`, `optim.train_exit_rate`, `data.hops_beyond_reach`; the reach check now uses `n_loops * L * (W-1)` |
 | `rwc/data/synthetic.py` | Two-hop with both pairs beyond the reach (`hops_beyond_reach`), which removes the local leak that made A- drop two-hop |
 | `scripts/campaign.py` | The whole study split across several Colab sessions: plan, run a session's share, status, zip, merge, summary |
+| `scripts/check_results.py` | Checks every run of the campaign: done, half-done, failed or not started; complete logs and evaluation; commit and GPU; exit-cost tables; time left per session |
+| `REPRODUCE.md` | How to rebuild every result, and how to add experiments without disturbing a running campaign |
 | `scripts/make_notebooks.py` | Generates every notebook in `notebooks/` |
 | `notebooks/campaign/` | One notebook per Colab session (`session_K_of_4`) and `merge_results` |
 | `scripts/loop_study.py` | Resumable runner: geometries `ladder`, `loop2`, `loop4`, `deep`; tasks `recall2`, `recall16`, `hop2`; presets `calib`, `pilot`, `main`, `deep`; summary, decision, re-scoring, sharding |
 | `notebooks/01_pilot_T4.ipynb` | Stages 0 and 1 on Colab T4: calibration, then the go/no-go pilot |
 | `notebooks/02_main_study_T4.ipynb` | Stage 2 on Colab T4: main grid and deep |
-| `tests/` | A-'s 157 tests, unchanged, plus 41 in `tests/test_loops.py` and 14 in `tests/test_campaign.py` |
+| `tests/` | A-'s 157 tests, unchanged, plus 41 in `tests/test_loops.py`, 14 in `tests/test_campaign.py` and 11 in `tests/test_check_results.py` |
 | `evidence/cpu_checks/` | The CPU checks below: results, training logs and weights; `--summary` rebuilds them |
 
 ## Running
@@ -134,7 +139,7 @@ So the damage comes from **depth mismatch, not missing depth**. Memory written a
 ## Tests
 
 ```bash
-python -m pytest tests -q   # 212 tests, about 30 s on CPU
+python -m pytest tests -q   # 223 tests, about 30 s on CPU
 ```
 
 `tests/test_loops.py` checks the following:

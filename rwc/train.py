@@ -519,14 +519,20 @@ class Trainer:
 
     def _log_csv(self, m: StepMetrics) -> None:
         path = self.run_dir / "metrics.csv"
-        new = not path.exists()
-        # Flushed every write: stdout dies with the Colab session, this must not.
-        with path.open("a", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
-            if new:
-                writer.writeheader()
-            writer.writerow({k: getattr(m, k) for k in CSV_COLUMNS})
-            fh.flush()
+        row = {k: getattr(m, k) for k in CSV_COLUMNS}
+
+        def append() -> None:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            new = not path.exists()
+            # Flushed every write: stdout dies with the Colab session, this must not.
+            with path.open("a", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=CSV_COLUMNS)
+                if new:
+                    writer.writeheader()
+                writer.writerow(row)
+                fh.flush()
+
+        _retry_fs(append)
 
     def _maybe_heartbeat(self) -> None:
         now = time.time()
@@ -625,10 +631,36 @@ class Trainer:
 # --------------------------------------------------------------------------
 
 
+FS_RETRIES = 6          # Google Drive: up to ~16 s in all before giving up
+FS_RETRY_BASE_S = 0.5
+
+
+def _retry_fs(fn, retries: int = FS_RETRIES, base_s: float = FS_RETRY_BASE_S):
+    """Run a small file write, retrying when the folder seems not to exist yet.
+
+    On Colab the run folders live on Google Drive's FUSE mount, which can for a
+    moment report a folder it has just created as missing. In campaign_v1 this
+    crashed two runs at their first metrics.csv append
+    (FileNotFoundError on .../metrics.csv), when two processes started new runs
+    at the same moment. A real missing folder still fails after the retries.
+    """
+    for attempt in range(retries):
+        try:
+            return fn()
+        except FileNotFoundError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(base_s * 2 ** attempt)
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    def write() -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    _retry_fs(write)
 
 
 def _git_commit() -> Optional[str]:
